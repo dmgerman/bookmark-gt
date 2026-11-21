@@ -30,7 +30,10 @@
 ;; Location.  Sort headers, mark / flag-for-deletion / execute,
 ;; jump-same-window / jump-other-window, filter (`/'), edit-in-
 ;; place (rename / edit tags / edit annotation) all use built-in
-;; tabulated-list machinery — no advice on any other package.
+;; tabulated-list machinery.  The one advice the list installs is
+;; on `tabulated-list-print' and `tabulated-list-init-header', to
+;; keep the columns aligned under `text-scale-mode'; see "Text
+;; scaling" below.
 ;;
 ;; Filter registry (`bookmark-gt-filter-alist') and sort registry
 ;; (`bookmark-gt-sort-alist') are plain alists; see their defvar
@@ -39,6 +42,7 @@
 ;;; Code:
 
 (require 'bookmark)
+(require 'cl-lib)
 (require 'seq)
 (require 'tabulated-list)
 (require 'bookmark-gt-core)
@@ -392,6 +396,81 @@ buffers not derived from `bookmark-gt-list-mode'."
   (when (derived-mode-p 'bookmark-gt-list-mode)
     (bookmark-gt-list--state-changed)))
 
+;;;; Text scaling
+
+;; `tabulated-list' lines its columns up with `(space :align-to N)'
+;; display specs, in the header line and in every row.  N counts the
+;; frame's canonical character width, which `text-scale-mode' does
+;; not change, so each stop is multiplied by the ratio of the
+;; buffer's character width to the frame's.  The unscaled stop is
+;; kept in the `bookmark-gt-list-stop' text property, so that
+;; rescaling always starts from the original.  See "List columns
+;; under text scaling" in ai/architecture.md.
+
+(defun bookmark-gt-list-unload-function ()
+  "Remove the mode's advice, for `unload-feature'.
+Return nil so the rest of the unloading proceeds as usual."
+  (advice-remove 'tabulated-list-print #'bookmark-gt-list--rescale)
+  (advice-remove 'tabulated-list-init-header #'bookmark-gt-list--rescale)
+  nil)
+
+(defun bookmark-gt-list--scale-ratio ()
+  "Return the current buffer's character width over the frame's."
+  (/ (float (default-font-width)) (frame-char-width)))
+
+(defun bookmark-gt-list--align-stop (spec)
+  "Return the unscaled column stop of the display SPEC, or nil.
+Rows carry `(space :align-to N)'; the header line carries
+`(space :align-to (+ OFFSET N))', OFFSET being the line-number
+indent, which needs no scaling."
+  (when (eq (car-safe spec) 'space)
+    (let ((stop (plist-get (cdr spec) :align-to)))
+      (cond ((numberp stop) stop)
+            ((and (eq (car-safe stop) '+) (numberp (nth 2 stop)))
+             (nth 2 stop))))))
+
+(defun bookmark-gt-list--scaled-spec (spec base ratio)
+  "Return the display SPEC with its column stop set to BASE times RATIO."
+  (let ((stop (plist-get (cdr spec) :align-to)))
+    `(space :align-to ,(if (numberp stop)
+                           (* base ratio)
+                         `(+ ,(nth 1 stop) ,(* base ratio))))))
+
+(defun bookmark-gt-list--scale-stops (object ratio)
+  "Scale every column stop in OBJECT by RATIO.
+OBJECT is a string, or nil for the current buffer."
+  (let ((end (if object (length object) (point-max))))
+    (cl-loop
+     for pos = (if object 0 (point-min))
+     then (next-single-property-change pos 'display object end)
+     while (< pos end)
+     do (let* ((spec (get-text-property pos 'display object))
+               (base (or (get-text-property pos 'bookmark-gt-list-stop object)
+                         (bookmark-gt-list--align-stop spec))))
+          (when (and base (bookmark-gt-list--align-stop spec))
+            (add-text-properties
+             pos (next-single-property-change pos 'display object end)
+             (list 'display (bookmark-gt-list--scaled-spec spec base ratio)
+                   'bookmark-gt-list-stop base)
+             object))))))
+
+(defun bookmark-gt-list--rescale (&rest _)
+  "Scale the column stops of the rows and the header to the text scale.
+Run from `text-scale-mode-hook', and after `tabulated-list-print'
+and `tabulated-list-init-header', which lay the stops out afresh.
+A no-op in buffers not derived from `bookmark-gt-list-mode'."
+  (when (derived-mode-p 'bookmark-gt-list-mode)
+    (let ((ratio (bookmark-gt-list--scale-ratio))
+          (inhibit-read-only t))
+      (with-silent-modifications
+        (bookmark-gt-list--scale-stops nil ratio))
+      (when (consp header-line-format)
+        (seq-each (lambda (part)
+                    (when (stringp part)
+                      (bookmark-gt-list--scale-stops part ratio)))
+                  header-line-format)
+        (force-mode-line-update)))))
+
 ;;;; Mode + keymap
 
 (defvar-keymap bookmark-gt-list-mode-map
@@ -537,6 +616,11 @@ Sorting: click a column header, or press `S' for column-at-point sort.
   (unless bookmark-gt-list--state-loaded
     (bookmark-gt-list--state-load))
   (bookmark-gt-list--state-apply)
+  ;; Keep the columns aligned under `text-scale-mode'; see "Text
+  ;; scaling" above.
+  (advice-add 'tabulated-list-print :after #'bookmark-gt-list--rescale)
+  (advice-add 'tabulated-list-init-header :after #'bookmark-gt-list--rescale)
+  (add-hook 'text-scale-mode-hook #'bookmark-gt-list--rescale nil t)
   (tabulated-list-init-header))
 
 ;;;; Refresh

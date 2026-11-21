@@ -252,6 +252,40 @@ The pipeline function is called by `--create-record` after the
 name has been accepted, so a name refused by the same-name policy
 signals before the user is prompted for tags.
 
+## List columns under text scaling
+
+`tabulated-list` lines its columns up with `(space :align-to N)`
+display specs: every row carries `(space :align-to N)`, the
+header line carries `(space :align-to (+ header-line-indent-width
+N))`.  N counts the frame's canonical character width, which
+`text-scale-mode` does not change: the text grows, the stops stay
+where they were, a cell that runs past the next stop pushes the
+rest of its row to the right, and since cells differ in length
+every row is shifted by a different amount.  A face-relative unit
+such as `(N . default)` does not help: it is not measured in
+characters of the scaled font.
+
+`bookmark-gt-list--rescale` multiplies each stop by
+`(/ (float (default-font-width)) (frame-char-width))`.  The
+unscaled stop is kept in the `bookmark-gt-list-stop` text
+property, so rescaling starts from the original and never
+compounds.  It runs from the buffer-local `text-scale-mode-hook`
+and as `:after` advice on `tabulated-list-print` and
+`tabulated-list-init-header`, which lay the stops out afresh on
+every redraw; the advice is a no-op outside
+`bookmark-gt-list-mode`.
+
+- `bookmark-gt-list-mode` installs the hook and the advice in its
+  body, not at file load time (melpazoid flags advice added at
+  load time).  `bookmark-gt-list-unload-function` removes the
+  advice.
+- The list keeps the column header in the header line
+  (`tabulated-list-use-header-line` is t), so the header's stops
+  are scaled in `header-line-format`, not in the buffer text.
+- org-roam-gt, heisig-gt, anki-gt, kitty-gt and beads.el carry
+  the same code, each with its own prefix.  There is no shared
+  helper: each package stays free of a dependency on the others.
+
 ## Mutation notification path
 
 Every internal mutator ends with `(bookmark-gt--after-mutation

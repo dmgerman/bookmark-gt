@@ -972,6 +972,157 @@ Cleans up the buffer and file on exit."
         (should (equal tabulated-list-sort-key (cons "Name" nil)))
         (should (null bookmark-gt-list--filters))))))
 
+;;;; Text scaling
+
+(defun bookmark-gt-list-test--stops (object)
+  "Return the :align-to values of the display specs in OBJECT, in order.
+OBJECT is a string, or nil for the current buffer."
+  (let ((end (if object (length object) (point-max))))
+    (cl-loop for pos = (if object 0 (point-min))
+             then (next-single-property-change pos 'display object end)
+             while (< pos end)
+             for spec = (get-text-property pos 'display object)
+             when (eq (car-safe spec) 'space)
+             collect (plist-get (cdr spec) :align-to))))
+
+(defun bookmark-gt-list-test--spaced (&rest stops)
+  "Return a string of cells separated by spaces aligned to STOPS."
+  (mapconcat (lambda (stop)
+               (concat "cell"
+                       (propertize " " 'display `(space :align-to ,stop))))
+             stops ""))
+
+(defun bookmark-gt-list-test--header-stops ()
+  "Return the column stops of the current buffer's header line.
+`tabulated-list-init-header' puts the string holding them last in
+`header-line-format'."
+  (bookmark-gt-list-test--stops (car (last header-line-format))))
+
+(defun bookmark-gt-list-test--scaled (stops ratio)
+  "Return header or row STOPS each multiplied by RATIO."
+  (mapcar (lambda (stop)
+            (if (numberp stop)
+                (* stop ratio)
+              `(+ ,(nth 1 stop) ,(* (nth 2 stop) ratio))))
+          stops))
+
+(ert-deftest bookmark-gt-list-test-scale-row-stops ()
+  "A row's column stops are multiplied by the ratio."
+  (let ((s (bookmark-gt-list-test--spaced 10 20)))
+    (bookmark-gt-list--scale-stops s 1.5)
+    (should (equal (bookmark-gt-list-test--stops s) '(15.0 30.0)))))
+
+(ert-deftest bookmark-gt-list-test-scale-header-stop ()
+  "A header stop is scaled, its line-number offset is not."
+  (let ((s (propertize " " 'display
+                       '(space :align-to (+ header-line-indent-width 10)))))
+    (bookmark-gt-list--scale-stops s 2.0)
+    (should (equal (bookmark-gt-list-test--stops s)
+                   '((+ header-line-indent-width 20.0))))))
+
+(ert-deftest bookmark-gt-list-test-rescale-does-not-compound ()
+  "Rescaling starts from the original stops every time."
+  (let ((s (bookmark-gt-list-test--spaced 10 20)))
+    (bookmark-gt-list--scale-stops s 2.0)
+    (bookmark-gt-list--scale-stops s 3.0)
+    (should (equal (bookmark-gt-list-test--stops s) '(30.0 60.0)))
+    (bookmark-gt-list--scale-stops s 1.0)
+    (should (equal (bookmark-gt-list-test--stops s) '(10.0 20.0)))))
+
+(ert-deftest bookmark-gt-list-test-scale-leaves-other-display-alone ()
+  "Display properties that are not column stops are untouched."
+  (let ((s (concat (propertize "x" 'display "y")
+                   (propertize " " 'display '(space :width 3)))))
+    (bookmark-gt-list--scale-stops s 2.0)
+    (should (equal (get-text-property 0 'display s) "y"))
+    (should (equal (get-text-property 1 'display s) '(space :width 3)))))
+
+(ert-deftest bookmark-gt-list-test-scale-buffer-stops ()
+  "With no string, the stops of the current buffer are scaled."
+  (with-temp-buffer
+    (insert (bookmark-gt-list-test--spaced 4 8))
+    (bookmark-gt-list--scale-stops nil 2.0)
+    (should (equal (bookmark-gt-list-test--stops nil) '(8.0 16.0)))))
+
+(ert-deftest bookmark-gt-list-test-header-is-a-header-line ()
+  "The column header is in the header line, not in the buffer text.
+`bookmark-gt-list--rescale' scales the header in
+`header-line-format'; a header printed as buffer text would be
+scaled with the rows instead."
+  (bookmark-gt-test-with-clean-bookmarks
+    (bookmark-gt-create-non-file "one" 'bookmark-gt-handler-url-jump
+                              '((url . "https://one.example/")))
+    (bookmark-gt-list-test--in-buffer
+      (should tabulated-list-use-header-line)
+      (should (bookmark-gt-list-test--header-stops)))))
+
+(ert-deftest bookmark-gt-list-test-rescale-list-buffer ()
+  "The rows and the header of the list buffer follow the text scale."
+  (bookmark-gt-test-with-clean-bookmarks
+    (bookmark-gt-create-non-file "one" 'bookmark-gt-handler-url-jump
+                              '((url . "https://one.example/")))
+    (bookmark-gt-create-non-file "two" 'bookmark-gt-handler-url-jump
+                              '((url . "https://two.example/")))
+    (bookmark-gt-list-test--in-buffer
+      (let ((rows (bookmark-gt-list-test--stops nil))
+            (header (bookmark-gt-list-test--header-stops)))
+        (should rows)
+        (should header)
+        (cl-letf (((symbol-function 'bookmark-gt-list--scale-ratio)
+                   (lambda () 2.0)))
+          (bookmark-gt-list--rescale)
+          (should (equal (bookmark-gt-list-test--stops nil)
+                         (bookmark-gt-list-test--scaled rows 2.0)))
+          (should (equal (bookmark-gt-list-test--header-stops)
+                         (bookmark-gt-list-test--scaled header 2.0)))
+          ;; A redraw lays the stops out afresh; the advice scales
+          ;; them again, from the unscaled layout rather than the
+          ;; scaled one.
+          (tabulated-list-init-header)
+          (tabulated-list-print t)
+          (should (equal (bookmark-gt-list-test--stops nil)
+                         (bookmark-gt-list-test--scaled rows 2.0)))
+          (should (equal (bookmark-gt-list-test--header-stops)
+                         (bookmark-gt-list-test--scaled header 2.0))))))))
+
+(ert-deftest bookmark-gt-list-test-rescale-hooks-installed ()
+  "The list mode rescales on a text-scale change and on a redraw."
+  (bookmark-gt-test-with-clean-bookmarks
+    (bookmark-gt-create-non-file "one" 'bookmark-gt-handler-url-jump
+                              '((url . "https://one.example/")))
+    (bookmark-gt-list-test--in-buffer
+      (should (memq #'bookmark-gt-list--rescale text-scale-mode-hook))
+      (should (advice-member-p #'bookmark-gt-list--rescale
+                               'tabulated-list-print))
+      (should (advice-member-p #'bookmark-gt-list--rescale
+                               'tabulated-list-init-header))
+      (let ((rows (bookmark-gt-list-test--stops nil)))
+        (should rows)
+        (cl-letf (((symbol-function 'bookmark-gt-list--scale-ratio)
+                   (lambda () 1.5)))
+          (run-hooks 'text-scale-mode-hook))
+        (should (equal (bookmark-gt-list-test--stops nil)
+                       (bookmark-gt-list-test--scaled rows 1.5)))))))
+
+(ert-deftest bookmark-gt-list-test-rescale-elsewhere-is-a-no-op ()
+  "Outside the list mode, the advice leaves the buffer alone."
+  (with-temp-buffer
+    (insert (bookmark-gt-list-test--spaced 4 8))
+    (cl-letf (((symbol-function 'bookmark-gt-list--scale-ratio)
+               (lambda () 2.0)))
+      (bookmark-gt-list--rescale))
+    (should (equal (bookmark-gt-list-test--stops nil) '(4 8)))))
+
+(ert-deftest bookmark-gt-list-test-unload-function-removes-the-advice ()
+  "`unload-feature' leaves the tabulated-list printers as it found them."
+  (advice-add 'tabulated-list-print :after #'bookmark-gt-list--rescale)
+  (advice-add 'tabulated-list-init-header :after #'bookmark-gt-list--rescale)
+  (should-not (bookmark-gt-list-unload-function))
+  (should-not (advice-member-p #'bookmark-gt-list--rescale
+                               'tabulated-list-print))
+  (should-not (advice-member-p #'bookmark-gt-list--rescale
+                               'tabulated-list-init-header)))
+
 ;;;; Registration on the internal alist-changed hook
 
 (ert-deftest bookmark-gt-list-test-mode-adds-refresh-to-alist-changed-hook ()
